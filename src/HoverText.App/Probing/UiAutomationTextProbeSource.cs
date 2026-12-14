@@ -11,15 +11,22 @@ public sealed class UiAutomationTextProbeSource : ITextProbeSource
 {
     public Task<TextProbeResult> TryReadAsync(PointerPoint point, CancellationToken cancellationToken = default)
     {
+        // UI Automation calls are cross-process and can block when the target app is busy.
+        // Run them on a background (MTA) thread so the HoverText UI thread stays responsive.
+        return Task.Run(() => ReadAtPoint(point), cancellationToken);
+    }
+
+    private TextProbeResult ReadAtPoint(PointerPoint point)
+    {
         try
         {
-            return Task.FromResult(TryReadElement(
+            return TryReadElement(
                 AutomationElement.FromPoint(new System.Windows.Point(point.X, point.Y)),
-                point));
+                point);
         }
         catch
         {
-            return Task.FromResult(TextProbeResult.None(ProbeSource.UiAutomation));
+            return TextProbeResult.None(ProbeSource.UiAutomation);
         }
     }
 

@@ -31,6 +31,7 @@ public partial class OverlayWindow : Window
     private PixelSize? lastMagnifierDisplaySize;
     private PixelRect? lastCursorPlacement;
     private IntPtr windowHandle;
+    private bool? appliedInteractiveState;
 
     public OverlayWindow()
     {
@@ -47,7 +48,9 @@ public partial class OverlayWindow : Window
         bool needsLayout = !IsVisible || lastLayoutFingerprint != layoutFingerprint;
 
         ApplySettings(settings, result);
-        string sourceText = result.Source switch
+        // Keep the label stable across ticks: "Tip" used to be set only on layout changes and was then
+        // overwritten with the source name on the next tick.
+        string sourceText = result.DisplayKind == ProbeDisplayKind.Tooltip ? "Tip" : result.Source switch
         {
             ProbeSource.UiAutomation => "UI Automation",
             ProbeSource.Ocr => "OCR",
@@ -75,6 +78,11 @@ public partial class OverlayWindow : Window
         }
 
         PositionNearCursor(cursor, result.DisplayKind == ProbeDisplayKind.Magnifier);
+
+        if (!IsVisible)
+        {
+            appliedInteractiveState = null;
+        }
 
         SetInteractive(false);
         if (!IsVisible)
@@ -124,6 +132,11 @@ public partial class OverlayWindow : Window
         else
         {
             PositionNearCursor(fallbackCursor, smooth: false);
+        }
+
+        if (!IsVisible)
+        {
+            appliedInteractiveState = null;
         }
 
         SetInteractive(false);
@@ -235,14 +248,13 @@ public partial class OverlayWindow : Window
         Forms.Screen screen = Forms.Screen.FromPoint(new System.Drawing.Point(cursor.X, cursor.Y));
         System.Drawing.Rectangle area = screen.WorkingArea;
         var workArea = new PixelRect(area.Left, area.Top, area.Width, area.Height);
-        var overlaySize = new PixelSize((int)Math.Ceiling(ActualWidth), (int)Math.Ceiling(ActualHeight));
+        PixelSize overlaySize = GetOverlayPixelSize();
         PixelRect target = OverlayPlacement.PlaceNearCursor(cursor, overlaySize, workArea, margin: 8, offset: 18);
         PixelRect placement = smooth && IsVisible
             ? OverlayMotionSmoothing.MoveToward(lastCursorPlacement, target)
             : target;
         lastCursorPlacement = placement;
-        Left = placement.Left;
-        Top = placement.Top;
+        MoveToPixel(placement);
     }
 
     private void PositionNearAnchor(PixelRect anchor)
@@ -254,11 +266,37 @@ public partial class OverlayWindow : Window
             anchor.Height));
         System.Drawing.Rectangle area = screen.WorkingArea;
         var workArea = new PixelRect(area.Left, area.Top, area.Width, area.Height);
-        var overlaySize = new PixelSize((int)Math.Ceiling(ActualWidth), (int)Math.Ceiling(ActualHeight));
+        PixelSize overlaySize = GetOverlayPixelSize();
         PixelRect placement = OverlayPlacement.PlaceNearAnchor(anchor, overlaySize, workArea, margin: 8, offset: 14);
         lastCursorPlacement = null;
-        Left = placement.Left;
-        Top = placement.Top;
+        MoveToPixel(placement);
+    }
+
+    // Cursor, screen and UI Automation coordinates are physical pixels, while WPF sizes and
+    // Left/Top are device-independent units. Convert explicitly so the overlay lands next to
+    // the pointer on 125%/150%/200% display scaling instead of drifting away from it.
+    private PixelSize GetOverlayPixelSize()
+    {
+        DpiScale dpi = VisualTreeHelper.GetDpi(this);
+        return new PixelSize(
+            (int)Math.Ceiling(ActualWidth * dpi.DpiScaleX),
+            (int)Math.Ceiling(ActualHeight * dpi.DpiScaleY));
+    }
+
+    private void MoveToPixel(PixelRect placement)
+    {
+        DpiScale dpi = VisualTreeHelper.GetDpi(this);
+        double left = placement.Left / dpi.DpiScaleX;
+        double top = placement.Top / dpi.DpiScaleY;
+        if (!Left.Equals(left))
+        {
+            Left = left;
+        }
+
+        if (!Top.Equals(top))
+        {
+            Top = top;
+        }
     }
 
     private static System.Windows.Media.Brush GetCachedBrush(
@@ -297,11 +335,12 @@ public partial class OverlayWindow : Window
 
     private void SetInteractive(bool isInteractive)
     {
-        if (windowHandle == IntPtr.Zero)
+        if (windowHandle == IntPtr.Zero || appliedInteractiveState == isInteractive)
         {
             return;
         }
 
+        appliedInteractiveState = isInteractive;
         int style = GetWindowLong(windowHandle, GwlExStyle) | WsExToolWindow;
         if (isInteractive)
         {

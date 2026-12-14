@@ -15,8 +15,12 @@ namespace HoverText.App.Probing;
 
 public sealed class GpuDesktopDuplicationMagnifierBackend : IMagnifierBackend
 {
+    // Desktop duplication fails routinely (UAC secure desktop, lock screen, RDP, fullscreen exclusive apps).
+    // After a failure, use the GDI fallback for a while instead of rebuilding the D3D session every frame.
+    private static readonly TimeSpan RetryDelayAfterFailure = TimeSpan.FromSeconds(3);
     private readonly ScreenMagnifierFallback fallback = new();
     private DesktopDuplicationSession? session;
+    private DateTime gpuRetryNotBeforeUtc = DateTime.MinValue;
 
     public MagnifierBackendKind Kind => MagnifierBackendKind.GpuDesktopDuplication;
 
@@ -28,27 +32,33 @@ public sealed class GpuDesktopDuplicationMagnifierBackend : IMagnifierBackend
 
     public async Task<MagnifierResult> CaptureAsync(PointerPoint point, CancellationToken cancellationToken = default)
     {
-        try
+        if (DateTime.UtcNow >= gpuRetryNotBeforeUtc)
         {
-            PixelRect captureArea = MagnifierCaptureArea.FromPointer(point);
-            DesktopDuplicationSession activeSession = EnsureSession(point);
-            PixelRect clippedArea = activeSession.ClipToOutput(captureArea);
-            LastCapture = activeSession.Capture(clippedArea);
-            return MagnifierResult.Captured(clippedArea, MagnifierDefaults.Scale);
+            try
+            {
+                PixelRect captureArea = MagnifierCaptureArea.FromPointer(point);
+                DesktopDuplicationSession activeSession = EnsureSession(point);
+                PixelRect clippedArea = activeSession.ClipToOutput(captureArea);
+                LastCapture = activeSession.Capture(clippedArea);
+                return MagnifierResult.Captured(clippedArea, MagnifierDefaults.Scale);
+            }
+            catch
+            {
+                session?.Dispose();
+                session = null;
+                gpuRetryNotBeforeUtc = DateTime.UtcNow + RetryDelayAfterFailure;
+            }
         }
-        catch
-        {
-            session?.Dispose();
-            session = null;
-            MagnifierResult result = await fallback.CaptureAsync(point, cancellationToken);
-            LastCapture = fallback.LastCapture;
-            return result;
-        }
+
+        MagnifierResult result = await fallback.CaptureAsync(point, cancellationToken);
+        LastCapture = fallback.LastCapture;
+        return result;
     }
 
     public void Dispose()
     {
         session?.Dispose();
+        session = null;
         fallback.Dispose();
     }
 
@@ -91,6 +101,8 @@ public sealed class GpuDesktopDuplicationMagnifierBackend : IMagnifierBackend
         private readonly IDXGIOutputDuplication duplication;
         private readonly RawRect desktopCoordinates;
         private ID3D11Texture2D? latestFrameTexture;
+        private ID3D11Texture2D? stagingTexture;
+        private PixelSize stagingTextureSize;
 
         private DesktopDuplicationSession(
             IDXGIFactory1 factory,
@@ -126,18 +138,35 @@ public sealed class GpuDesktopDuplicationMagnifierBackend : IMagnifierBackend
                         continue;
                     }
 
-                    IDXGIOutput1 output1 = output.QueryInterface<IDXGIOutput1>();
-                    Result result = D3D11.D3D11CreateDevice(
-                        adapter,
-                        DriverType.Unknown,
-                        DeviceCreationFlags.BgraSupport,
-                        FeatureLevels,
-                        out ID3D11Device? device,
-                        out ID3D11DeviceContext? context);
-                    result.CheckError();
+                    IDXGIOutput1? output1 = null;
+                    ID3D11Device? device = null;
+                    ID3D11DeviceContext? context = null;
+                    try
+                    {
+                        output1 = output.QueryInterface<IDXGIOutput1>();
+                        Result result = D3D11.D3D11CreateDevice(
+                            adapter,
+                            DriverType.Unknown,
+                            DeviceCreationFlags.BgraSupport,
+                            FeatureLevels,
+                            out device,
+                            out context);
+                        result.CheckError();
 
-                    IDXGIOutputDuplication duplication = output1.DuplicateOutput(device);
-                    return new DesktopDuplicationSession(factory, adapter, output, output1, device, context, duplication, rect);
+                        IDXGIOutputDuplication duplication = output1.DuplicateOutput(device);
+                        return new DesktopDuplicationSession(factory, adapter, output, output1, device!, context!, duplication, rect);
+                    }
+                    catch
+                    {
+                        // Release everything created so far; otherwise each failed attempt leaks COM objects.
+                        context?.Dispose();
+                        device?.Dispose();
+                        output1?.Dispose();
+                        output.Dispose();
+                        adapter.Dispose();
+                        factory.Dispose();
+                        throw;
+                    }
                 }
 
                 adapter.Dispose();
@@ -198,6 +227,7 @@ public sealed class GpuDesktopDuplicationMagnifierBackend : IMagnifierBackend
 
         public void Dispose()
         {
+            stagingTexture?.Dispose();
             latestFrameTexture?.Dispose();
             duplication.Dispose();
             context.Dispose();
@@ -234,6 +264,21 @@ public sealed class GpuDesktopDuplicationMagnifierBackend : IMagnifierBackend
             return device.CreateTexture2D(description);
         }
 
+        private ID3D11Texture2D GetStagingTexture(PixelRect captureArea)
+        {
+            // The capture size is almost always the same, so reuse one staging texture instead of
+            // allocating a new GPU resource for every frame (~60 per second while magnifying).
+            var size = new PixelSize(captureArea.Width, captureArea.Height);
+            if (stagingTexture is null || stagingTextureSize != size)
+            {
+                stagingTexture?.Dispose();
+                stagingTexture = CreateStagingTexture(captureArea);
+                stagingTextureSize = size;
+            }
+
+            return stagingTexture;
+        }
+
         private ID3D11Texture2D CreateStagingTexture(PixelRect captureArea)
         {
             var description = new Texture2DDescription(
@@ -254,7 +299,7 @@ public sealed class GpuDesktopDuplicationMagnifierBackend : IMagnifierBackend
 
         private BitmapSource CaptureFromTexture(ID3D11Texture2D sourceTexture, PixelRect captureArea)
         {
-            using ID3D11Texture2D stagingTexture = CreateStagingTexture(captureArea);
+            ID3D11Texture2D stagingTexture = GetStagingTexture(captureArea);
             var sourceBox = new Box(
                 captureArea.Left - desktopCoordinates.Left,
                 captureArea.Top - desktopCoordinates.Top,

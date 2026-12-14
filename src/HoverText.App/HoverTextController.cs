@@ -24,6 +24,10 @@ public sealed class HoverTextController : IDisposable
     private HoverTextSettings settings;
     private ProbeResult? cachedMagnifierResult;
     private MagnifierFrameState? cachedMagnifierFrame;
+    private ProbeResult? cachedTextResult;
+    private PointerPoint cachedTextPoint;
+    private TimeSpan cachedTextAt;
+    private int loggedTickFailures;
 
     public HoverTextController(
         OverlayWindow overlayWindow,
@@ -56,6 +60,7 @@ public sealed class HoverTextController : IDisposable
     public void UpdateSettings(HoverTextSettings updatedSettings)
     {
         settings = updatedSettings;
+        ClearTextCache();
         timer.Interval = TimeSpan.FromMilliseconds(settings.PollIntervalMilliseconds);
         if (magnifier.Kind != settings.MagnifierBackend)
         {
@@ -97,12 +102,14 @@ public sealed class HoverTextController : IDisposable
             if (!magnifierPressed && !hoverTextPressed)
             {
                 ClearMagnifierCache();
+                ClearTextCache();
                 overlayWindow.Hide();
                 return;
             }
 
             if (magnifierPressed)
             {
+                ClearTextCache();
                 await ShowMagnifierAsync(point);
                 return;
             }
@@ -123,7 +130,23 @@ public sealed class HoverTextController : IDisposable
                 }
             }
 
-            ProbeResult result = await pipeline.ProbeTextAsync(point, settings);
+            ProbeResult result;
+            TimeSpan now = ElapsedSinceStart();
+            if (cachedTextResult is not null
+                && TextProbeCachePolicy.CanReuse(cachedTextPoint, point, now - cachedTextAt))
+            {
+                // The pointer has not moved: reuse the last result instead of re-running
+                // UI Automation and OCR every poll interval.
+                result = cachedTextResult;
+            }
+            else
+            {
+                result = await pipeline.ProbeTextAsync(point, settings);
+                cachedTextResult = result;
+                cachedTextPoint = point;
+                cachedTextAt = ElapsedSinceStart();
+            }
+
             if (result.DisplayKind == ProbeDisplayKind.Empty || result.Source == ProbeSource.None)
             {
                 overlayWindow.Hide();
@@ -132,10 +155,12 @@ public sealed class HoverTextController : IDisposable
 
             overlayWindow.ShowProbeResult(result, settings, point, null);
         }
-        catch
+        catch (Exception ex)
         {
+            ReportTickFailure(ex);
             overlayWindow.Hide();
             ClearMagnifierCache();
+            ClearTextCache();
         }
         finally
         {
@@ -193,6 +218,21 @@ public sealed class HoverTextController : IDisposable
 
         magnifier.HideExternal();
         overlayWindow.ShowProbeResult(result, settings, point, magnifier.LastCapture);
+    }
+
+    private void ClearTextCache()
+    {
+        cachedTextResult = null;
+    }
+
+    private void ReportTickFailure(Exception ex)
+    {
+        // Log the first few failures only; this runs every poll interval and must not flood the disk.
+        if (loggedTickFailures < 5)
+        {
+            loggedTickFailures++;
+            ErrorLog.Write("Hover probe failed", ex);
+        }
     }
 
     private void ClearMagnifierCache()

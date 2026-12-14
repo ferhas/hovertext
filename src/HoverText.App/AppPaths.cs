@@ -4,14 +4,11 @@ namespace HoverText.App;
 
 public static class AppPaths
 {
-    public static string SettingsFilePath
-    {
-        get
-        {
-            string directory = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                "HoverText");
-            return Path.Combine(directory, "settings.json");
-        }
-    }
+    public static string DataDirectory => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        "HoverText");
+
+    public static string SettingsFilePath => Path.Combine(DataDirectory, "settings.json");
+
+    public static string ErrorLogFilePath => Path.Combine(DataDirectory, "error.log");
 }

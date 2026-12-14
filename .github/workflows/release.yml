@@ -57,16 +57,26 @@ jobs:
           New-Item -ItemType Directory -Force -Path .\artifacts\release | Out-Null
           Copy-Item .\artifacts\publish\win-x64\HoverText.App.exe .\artifacts\release\HoverText-win-x64.exe -Force
           $sha = (Get-FileHash .\artifacts\release\HoverText-win-x64.exe -Algorithm SHA256).Hash
-          $notes = @(
-            "Windows x64 standalone EXE release.",
+          $versionNotes = ".\docs\release-notes\$env:RELEASE_TAG.md"
+          if (Test-Path $versionNotes) {
+            # Per-version release notes written alongside the code change.
+            $body = @(Get-Content -Path $versionNotes -Encoding UTF8)
+          } else {
+            $body = @(
+              "Windows x64 standalone EXE release.",
+              "",
+              "## What's included",
+              "- Windows Hover Text-style floating text reader for low-vision users.",
+              "- UI Automation text reading, optional local OCR fallback, and pixel magnifier fallback.",
+              "- Selectable GDI screenshot, Windows Magnification API, and GPU / DirectX desktop duplication magnifier backends.",
+              "",
+              "## SEO / search terms",
+              "Windows Hover Text, low vision accessibility, Windows screen magnifier alternative, cursor text magnifier, UI Automation text reader, OCR text reader, WPF accessibility tool, assistive technology for visually impaired Windows users."
+            )
+          }
+          $notes = $body + @(
             "",
-            "## What's included",
-            "- Windows Hover Text-style floating text reader for low-vision users.",
-            "- UI Automation text reading, optional local OCR fallback, and pixel magnifier fallback.",
-            "- Selectable GDI screenshot, Windows Magnification API, and GPU / DirectX desktop duplication magnifier backends.",
-            "",
-            "## SEO / search terms",
-            "Windows Hover Text, low vision accessibility, Windows screen magnifier alternative, cursor text magnifier, UI Automation text reader, OCR text reader, WPF accessibility tool, assistive technology for visually impaired Windows users.",
+            "---",
             "",
             "Download asset: HoverText-win-x64.exe",
             "",

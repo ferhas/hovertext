@@ -8,7 +8,29 @@ namespace HoverText.App.Probing;
 
 public sealed class UiAutomationHoverTypingProbeSource : IHoverTypingProbeSource
 {
+    // Server-side pre-filter: a superset of what HoverTypingTextEntryClassifier can accept
+    // (Edit/Document always; Group/Text only when keyboard focusable). Each match is still checked
+    // with the classifier, so behaviour is unchanged while far fewer elements cross the process boundary.
+    private static readonly System.Windows.Automation.Condition EditableCandidateCondition = new OrCondition(
+        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document),
+        new AndCondition(
+            new OrCondition(
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group),
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text)),
+            new PropertyCondition(AutomationElement.IsKeyboardFocusableProperty, true)));
+
+    private static readonly System.Windows.Automation.Condition TextControlCondition =
+        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text);
+
     public Task<HoverTypingSnapshot> ReadAsync(CancellationToken cancellationToken = default)
+    {
+        // UI Automation calls are cross-process and can block for a long time when the target app is busy.
+        // Run them on a background (MTA) thread so the HoverText UI thread stays responsive.
+        return Task.Run(ReadSnapshot, cancellationToken);
+    }
+
+    private static HoverTypingSnapshot ReadSnapshot()
     {
         try
         {
@@ -16,15 +38,15 @@ public sealed class UiAutomationHoverTypingProbeSource : IHoverTypingProbeSource
             HoverTypingSnapshot snapshot = ReadFocusedElement(focused);
             if (snapshot.HasTextEntry)
             {
-                return Task.FromResult(snapshot);
+                return snapshot;
             }
 
             AutomationElement? fallback = FindEditableDescendantNearFocus(focused);
-            return Task.FromResult(ReadFocusedElement(fallback));
+            return ReadFocusedElement(fallback);
         }
         catch
         {
-            return Task.FromResult(HoverTypingSnapshot.None());
+            return HoverTypingSnapshot.None();
         }
     }
 
@@ -127,7 +149,7 @@ public sealed class UiAutomationHoverTypingProbeSource : IHoverTypingProbeSource
 
         AutomationElementCollection descendants = root.FindAll(
             TreeScope.Descendants,
-            System.Windows.Automation.Condition.TrueCondition);
+            EditableCandidateCondition);
         AutomationElement? best = null;
         int bestTop = int.MinValue;
         for (int index = 0; index < descendants.Count; index++)
@@ -209,20 +231,22 @@ public sealed class UiAutomationHoverTypingProbeSource : IHoverTypingProbeSource
 
     private static string[] ReadDescendantTextNames(AutomationElement element)
     {
-        AutomationElementCollection descendants = element.FindAll(
-            TreeScope.Descendants,
-            System.Windows.Automation.Condition.TrueCondition);
+        // Filter to Text controls on the provider side and fetch their names in the same round trip.
+        var cacheRequest = new CacheRequest
+        {
+            AutomationElementMode = AutomationElementMode.None
+        };
+        cacheRequest.Add(AutomationElement.NameProperty);
+        AutomationElementCollection descendants;
+        using (cacheRequest.Activate())
+        {
+            descendants = element.FindAll(TreeScope.Descendants, TextControlCondition);
+        }
+
         var names = new List<string>();
         for (int index = 0; index < descendants.Count; index++)
         {
-            AutomationElement descendant = descendants[index];
-            object controlType = descendant.GetCurrentPropertyValue(AutomationElement.ControlTypeProperty, ignoreDefaultValue: true);
-            if (!Equals(controlType, ControlType.Text))
-            {
-                continue;
-            }
-
-            string name = ReadStringProperty(descendant, AutomationElement.NameProperty);
+            string name = descendants[index].Cached.Name;
             if (!string.IsNullOrWhiteSpace(name))
             {
                 names.Add(name.Trim());

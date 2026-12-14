@@ -1,4 +1,5 @@
 using HoverText.Core.Overlay;
+using Forms = System.Windows.Forms;
 
 namespace HoverText.App.Probing;
 
@@ -9,8 +10,12 @@ public static class MagnifierCaptureArea
 
     public static PixelRect FromPointer(PointerPoint point)
     {
-        int x = Math.Max(0, point.X - Width / 2);
-        int y = Math.Max(0, point.Y - Height / 2);
-        return new PixelRect(x, y, Width, Height);
+        return CaptureRegion.AroundPointer(point, new PixelSize(Width, Height), ScreenBoundsAt(point));
+    }
+
+    public static PixelRect ScreenBoundsAt(PointerPoint point)
+    {
+        System.Drawing.Rectangle bounds = Forms.Screen.FromPoint(new System.Drawing.Point(point.X, point.Y)).Bounds;
+        return new PixelRect(bounds.Left, bounds.Top, bounds.Width, bounds.Height);
     }
 }

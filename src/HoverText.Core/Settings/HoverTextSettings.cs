@@ -18,6 +18,10 @@ public sealed record HoverTextSettings
 {
     public const int MinimumFontSize = 40;
 
+    public const int MinimumPollIntervalMilliseconds = 30;
+
+    public const int MaximumPollIntervalMilliseconds = 2000;
+
     public TriggerKey TriggerKey { get; init; }
 
     public int FontSize { get; init; }

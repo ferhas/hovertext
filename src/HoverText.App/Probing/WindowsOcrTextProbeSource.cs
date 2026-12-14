@@ -1,14 +1,13 @@
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
-using System.IO;
+using System.Runtime.InteropServices;
 using HoverText.Core.Overlay;
 using HoverText.Core.Probing;
 using Windows.Globalization;
 using Windows.Graphics.Imaging;
 using Windows.Media.Ocr;
 using Windows.Storage.Streams;
-using Forms = System.Windows.Forms;
 
 namespace HoverText.App.Probing;
 
@@ -29,32 +28,33 @@ public sealed class WindowsOcrTextProbeSource : ITextProbeSource
 
         try
         {
-            byte[] image = CaptureAroundPoint(point);
-            using var stream = new InMemoryRandomAccessStream();
-            using (IOutputStream outputStream = stream.GetOutputStreamAt(0))
-            using (var writer = new DataWriter(outputStream))
-            {
-                writer.WriteBytes(image);
-                await writer.StoreAsync().AsTask(cancellationToken);
-                await writer.FlushAsync().AsTask(cancellationToken);
-                writer.DetachStream();
-            }
-
-            stream.Seek(0);
-            BitmapDecoder decoder = await BitmapDecoder.CreateAsync(stream).AsTask(cancellationToken);
-            using SoftwareBitmap bitmap = await decoder
-                .GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied)
-                .AsTask(cancellationToken);
+            // Screen capture and upscaling are CPU work; keep them off the UI thread.
+            CapturedImage capture = await Task.Run(() => CaptureAroundPoint(point), cancellationToken);
+            using SoftwareBitmap bitmap = SoftwareBitmap.CreateCopyFromBuffer(
+                ToBuffer(capture.Pixels),
+                BitmapPixelFormat.Bgra8,
+                capture.Width,
+                capture.Height,
+                BitmapAlphaMode.Premultiplied);
             OcrResult result = await ocrEngine.RecognizeAsync(bitmap).AsTask(cancellationToken);
-            string normalized = Normalize(result);
-            return string.IsNullOrWhiteSpace(normalized)
+            string text = SelectText(result, capture.CursorX, capture.CursorY);
+            return string.IsNullOrWhiteSpace(text)
                 ? TextProbeResult.None(ProbeSource.Ocr)
-                : TextProbeResult.Found(normalized, ProbeSource.Ocr);
+                : TextProbeResult.Found(text, ProbeSource.Ocr);
         }
         catch
         {
             return TextProbeResult.None(ProbeSource.Ocr);
         }
+    }
+
+    private readonly record struct CapturedImage(byte[] Pixels, int Width, int Height, double CursorX, double CursorY);
+
+    private static IBuffer ToBuffer(byte[] pixels)
+    {
+        var writer = new DataWriter();
+        writer.WriteBytes(pixels);
+        return writer.DetachBuffer();
     }
 
     private static OcrEngine? CreateEngine()
@@ -76,42 +76,73 @@ public sealed class WindowsOcrTextProbeSource : ITextProbeSource
         return fallback is null ? null : OcrEngine.TryCreateFromLanguage(fallback);
     }
 
-    private static byte[] CaptureAroundPoint(PointerPoint point)
+    private static CapturedImage CaptureAroundPoint(PointerPoint point)
     {
-        Rectangle virtualScreen = Forms.SystemInformation.VirtualScreen;
-        int x = Clamp(point.X - CaptureWidth / 2, virtualScreen.Left, Math.Max(virtualScreen.Left, virtualScreen.Right - CaptureWidth));
-        int y = Clamp(point.Y - CaptureHeight / 2, virtualScreen.Top, Math.Max(virtualScreen.Top, virtualScreen.Bottom - CaptureHeight));
+        PixelRect area = CaptureRegion.AroundPointer(
+            point,
+            new PixelSize(CaptureWidth, CaptureHeight),
+            MagnifierCaptureArea.ScreenBoundsAt(point));
 
-        using var capture = new Bitmap(CaptureWidth, CaptureHeight, PixelFormat.Format32bppArgb);
+        using var capture = new Bitmap(area.Width, area.Height, PixelFormat.Format32bppArgb);
         using (Graphics graphics = Graphics.FromImage(capture))
         {
-            graphics.CopyFromScreen(x, y, 0, 0, new Size(CaptureWidth, CaptureHeight), CopyPixelOperation.SourceCopy);
+            graphics.CopyFromScreen(area.Left, area.Top, 0, 0, new Size(area.Width, area.Height), CopyPixelOperation.SourceCopy);
         }
 
-        using var scaled = new Bitmap(CaptureWidth * CaptureScale, CaptureHeight * CaptureScale, PixelFormat.Format32bppArgb);
+        int scaledWidth = area.Width * CaptureScale;
+        int scaledHeight = area.Height * CaptureScale;
+        using var scaled = new Bitmap(scaledWidth, scaledHeight, PixelFormat.Format32bppArgb);
         using (Graphics graphics = Graphics.FromImage(scaled))
         {
             graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
             graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
-            graphics.DrawImage(capture, new Rectangle(0, 0, scaled.Width, scaled.Height));
+            graphics.DrawImage(capture, new Rectangle(0, 0, scaledWidth, scaledHeight));
         }
 
-        using var memory = new MemoryStream();
-        scaled.Save(memory, ImageFormat.Png);
-        return memory.ToArray();
+        // Copy raw BGRA pixels directly instead of encoding to PNG and decoding again.
+        BitmapData data = scaled.LockBits(
+            new Rectangle(0, 0, scaledWidth, scaledHeight),
+            ImageLockMode.ReadOnly,
+            PixelFormat.Format32bppArgb);
+        try
+        {
+            int stride = scaledWidth * 4;
+            byte[] pixels = new byte[stride * scaledHeight];
+            for (int row = 0; row < scaledHeight; row++)
+            {
+                Marshal.Copy(IntPtr.Add(data.Scan0, row * data.Stride), pixels, row * stride, stride);
+            }
+
+            return new CapturedImage(
+                pixels,
+                scaledWidth,
+                scaledHeight,
+                (point.X - area.Left) * CaptureScale,
+                (point.Y - area.Top) * CaptureScale);
+        }
+        finally
+        {
+            scaled.UnlockBits(data);
+        }
     }
 
-    private static int Clamp(int value, int min, int max)
+    private static string SelectText(OcrResult result, double cursorX, double cursorY)
     {
-        return Math.Min(Math.Max(value, min), max);
-    }
+        var lines = new List<OcrLineBox>();
+        foreach (OcrLine line in result.Lines)
+        {
+            if (line.Words.Count == 0)
+            {
+                continue;
+            }
 
-    private static string Normalize(OcrResult result)
-    {
-        return string.Join(
-            ' ',
-            result.Lines
-                .Select(line => line.Text.Trim())
-                .Where(line => line.Length > 0));
+            double left = line.Words.Min(word => word.BoundingRect.Left);
+            double top = line.Words.Min(word => word.BoundingRect.Top);
+            double right = line.Words.Max(word => word.BoundingRect.Right);
+            double bottom = line.Words.Max(word => word.BoundingRect.Bottom);
+            lines.Add(new OcrLineBox(line.Text, left, top, right, bottom));
+        }
+
+        return OcrLineSelector.Select(lines, cursorX, cursorY, maxVerticalDistance: 24 * CaptureScale);
     }
 }

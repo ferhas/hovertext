@@ -25,6 +25,9 @@ public partial class App : System.Windows.Application
     {
         base.OnStartup(e);
         System.Windows.Media.RenderOptions.ProcessRenderMode = RenderMode.Default;
+        DispatcherUnhandledException += OnDispatcherUnhandledException;
+        TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
+        AppDomain.CurrentDomain.UnhandledException += OnDomainUnhandledException;
 
         singleInstanceLock = SingleInstanceLock.TryAcquire(@"Local\HoverText.App");
         if (!singleInstanceLock.IsPrimaryInstance)
@@ -37,7 +40,7 @@ public partial class App : System.Windows.Application
         settings = await settingsStore.LoadAsync();
 
         startupManager = new StartupManager("HoverText");
-        startupManager.SetEnabled(settings.StartWithWindows);
+        TryApplyStartupRegistration(settings.StartWithWindows);
 
         var overlay = new OverlayWindow();
         var automation = new UiAutomationTextProbeSource();
@@ -66,14 +69,44 @@ public partial class App : System.Windows.Application
             () => Shutdown());
 
         StartupUiPolicy uiPolicy = StartupUiPolicy.CreateDefault();
-        if (uiPolicy.ShowTaskbarControlWindow || e.Args.Contains("--show-window", StringComparer.OrdinalIgnoreCase))
+        if (uiPolicy.ShowTaskbarControlWindow
+            || e.Args.Contains("--show-window", StringComparer.OrdinalIgnoreCase)
+            || e.Args.Contains("--show-settings", StringComparer.OrdinalIgnoreCase))
         {
             OpenSettingsWindow();
         }
+    }
 
-        if (e.Args.Contains("--show-settings", StringComparer.OrdinalIgnoreCase))
+    private void OnDispatcherUnhandledException(object sender, System.Windows.Threading.DispatcherUnhandledExceptionEventArgs e)
+    {
+        // Keep the tray app alive: a single failed probe or save should not take the reader away from the user.
+        ErrorLog.Write("Unhandled UI exception", e.Exception);
+        e.Handled = true;
+    }
+
+    private static void OnUnobservedTaskException(object? sender, UnobservedTaskExceptionEventArgs e)
+    {
+        ErrorLog.Write("Unobserved task exception", e.Exception);
+        e.SetObserved();
+    }
+
+    private static void OnDomainUnhandledException(object sender, UnhandledExceptionEventArgs e)
+    {
+        if (e.ExceptionObject is Exception exception)
         {
-            OpenSettingsWindow();
+            ErrorLog.Write("Fatal exception", exception);
+        }
+    }
+
+    private void TryApplyStartupRegistration(bool enabled)
+    {
+        try
+        {
+            startupManager?.SetEnabled(enabled);
+        }
+        catch (Exception ex)
+        {
+            ErrorLog.Write("Failed to update Start with Windows", ex);
         }
     }
 
@@ -115,24 +148,44 @@ public partial class App : System.Windows.Application
         }
 
         settings = updated;
-        await settingsStore.SaveAsync(settings);
-        startupManager.SetEnabled(settings.StartWithWindows);
+        // Apply the new settings immediately; persisting them is best effort.
         controller?.UpdateSettings(settings);
         trayIcon?.UpdateSettings(settings);
+        TryApplyStartupRegistration(settings.StartWithWindows);
+        try
+        {
+            await settingsStore.SaveAsync(settings);
+        }
+        catch (Exception ex)
+        {
+            ErrorLog.Write("Failed to save settings", ex);
+        }
     }
 
     private async void ToggleOcr()
     {
-        await SaveSettingsAsync(settings with { IsOcrEnabled = !settings.IsOcrEnabled });
+        await SaveSettingsSafelyAsync(settings with { IsOcrEnabled = !settings.IsOcrEnabled });
     }
 
     private async void ToggleHoverTyping()
     {
-        await SaveSettingsAsync(settings with { IsHoverTypingEnabled = !settings.IsHoverTypingEnabled });
+        await SaveSettingsSafelyAsync(settings with { IsHoverTypingEnabled = !settings.IsHoverTypingEnabled });
     }
 
     private async void ToggleStartup()
     {
-        await SaveSettingsAsync(settings with { StartWithWindows = !settings.StartWithWindows });
+        await SaveSettingsSafelyAsync(settings with { StartWithWindows = !settings.StartWithWindows });
+    }
+
+    private async Task SaveSettingsSafelyAsync(HoverTextSettings updated)
+    {
+        try
+        {
+            await SaveSettingsAsync(updated);
+        }
+        catch (Exception ex)
+        {
+            ErrorLog.Write("Failed to apply settings", ex);
+        }
     }
 }

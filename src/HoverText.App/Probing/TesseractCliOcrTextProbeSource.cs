@@ -28,7 +28,7 @@ public sealed class TesseractCliOcrTextProbeSource : ITextProbeSource
         string imagePath = Path.Combine(Path.GetTempPath(), $"hovertext-ocr-{Guid.NewGuid():N}.png");
         try
         {
-            CaptureAroundPoint(point, imagePath);
+            await Task.Run(() => CaptureAroundPoint(point, imagePath), cancellationToken);
             string output = await RunTesseractAsync(imagePath, cancellationToken);
             string normalized = string.Join(' ', output.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
             return string.IsNullOrWhiteSpace(normalized)
@@ -41,20 +41,22 @@ public sealed class TesseractCliOcrTextProbeSource : ITextProbeSource
         }
         finally
         {
-            if (File.Exists(imagePath))
-            {
-                File.Delete(imagePath);
-            }
+            TryDelete(imagePath);
         }
     }
 
     private static void CaptureAroundPoint(PointerPoint point, string imagePath)
     {
-        int x = Math.Max(0, point.X - CaptureWidth / 2);
-        int y = Math.Max(0, point.Y - CaptureHeight / 2);
-        using var bitmap = new Bitmap(CaptureWidth, CaptureHeight);
-        using Graphics graphics = Graphics.FromImage(bitmap);
-        graphics.CopyFromScreen(x, y, 0, 0, new Size(CaptureWidth, CaptureHeight));
+        PixelRect area = CaptureRegion.AroundPointer(
+            point,
+            new PixelSize(CaptureWidth, CaptureHeight),
+            MagnifierCaptureArea.ScreenBoundsAt(point));
+        using var bitmap = new Bitmap(area.Width, area.Height);
+        using (Graphics graphics = Graphics.FromImage(bitmap))
+        {
+            graphics.CopyFromScreen(area.Left, area.Top, 0, 0, new Size(area.Width, area.Height));
+        }
+
         bitmap.Save(imagePath, ImageFormat.Png);
     }
 
@@ -67,14 +69,52 @@ public sealed class TesseractCliOcrTextProbeSource : ITextProbeSource
             Arguments = $"\"{imagePath}\" stdout --psm 6",
             UseShellExecute = false,
             RedirectStandardOutput = true,
-            RedirectStandardError = true,
+            // stderr is not read; redirecting it without reading could fill the pipe and hang tesseract.
+            RedirectStandardError = false,
             CreateNoWindow = true
         };
 
         process.Start();
-        Task<string> outputTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
-        await process.WaitForExitAsync(cancellationToken).WaitAsync(TimeSpan.FromSeconds(2), cancellationToken);
-        return await outputTask;
+        try
+        {
+            Task<string> outputTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
+            await process.WaitForExitAsync(cancellationToken).WaitAsync(TimeSpan.FromSeconds(2), cancellationToken);
+            return await outputTask;
+        }
+        catch
+        {
+            // On timeout or cancellation, do not leave an orphaned tesseract.exe running in the background.
+            TryKill(process);
+            throw;
+        }
+    }
+
+    private static void TryKill(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+            }
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+        {
+        }
+    }
+
+    private static void TryDelete(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
     }
 
     private static string? FindTesseract()

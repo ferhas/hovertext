@@ -16,11 +16,20 @@ public sealed class JsonSettingsStore(string path)
             return HoverTextSettings.CreateDefault();
         }
 
-        string json = await File.ReadAllTextAsync(path, cancellationToken);
-        HoverTextSettings? settings = JsonSerializer.Deserialize<HoverTextSettings>(json, Options);
-        return Normalize(
-            settings ?? HoverTextSettings.CreateDefault(),
-            GetPropertyNames(json));
+        try
+        {
+            string json = await File.ReadAllTextAsync(path, cancellationToken);
+            HoverTextSettings? settings = JsonSerializer.Deserialize<HoverTextSettings>(json, Options);
+            return Normalize(
+                settings ?? HoverTextSettings.CreateDefault(),
+                GetPropertyNames(json));
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+        {
+            // A corrupt or unreadable settings file must never stop the app from starting.
+            BackupUnreadableFile();
+            return HoverTextSettings.CreateDefault();
+        }
     }
 
     public async Task SaveAsync(HoverTextSettings settings, CancellationToken cancellationToken = default)
@@ -31,8 +40,25 @@ public sealed class JsonSettingsStore(string path)
             Directory.CreateDirectory(directory);
         }
 
-        await using FileStream stream = File.Create(path);
-        await JsonSerializer.SerializeAsync(stream, settings, Options, cancellationToken);
+        // Write to a temporary file first so an interrupted save cannot leave a truncated settings file.
+        string tempPath = path + ".tmp";
+        await using (FileStream stream = File.Create(tempPath))
+        {
+            await JsonSerializer.SerializeAsync(stream, settings, Options, cancellationToken);
+        }
+
+        File.Move(tempPath, path, overwrite: true);
+    }
+
+    private void BackupUnreadableFile()
+    {
+        try
+        {
+            File.Copy(path, path + ".bad", overwrite: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
     }
 
     private static HoverTextSettings Normalize(HoverTextSettings settings, IReadOnlySet<string> propertyNames)
@@ -41,6 +67,23 @@ public sealed class JsonSettingsStore(string path)
         if (settings.FontSize < HoverTextSettings.MinimumFontSize)
         {
             settings = settings with { FontSize = HoverTextSettings.MinimumFontSize };
+        }
+
+        if (settings.PollIntervalMilliseconds < HoverTextSettings.MinimumPollIntervalMilliseconds
+            || settings.PollIntervalMilliseconds > HoverTextSettings.MaximumPollIntervalMilliseconds)
+        {
+            settings = settings with
+            {
+                PollIntervalMilliseconds = Math.Clamp(
+                    settings.PollIntervalMilliseconds <= 0 ? defaults.PollIntervalMilliseconds : settings.PollIntervalMilliseconds,
+                    HoverTextSettings.MinimumPollIntervalMilliseconds,
+                    HoverTextSettings.MaximumPollIntervalMilliseconds)
+            };
+        }
+
+        if (!Enum.IsDefined(settings.TriggerKey))
+        {
+            settings = settings with { TriggerKey = defaults.TriggerKey };
         }
 
         if (!propertyNames.Contains(nameof(HoverTextSettings.IsMagnifierEnabled)))

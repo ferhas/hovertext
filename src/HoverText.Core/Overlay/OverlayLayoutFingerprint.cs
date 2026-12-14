@@ -11,11 +11,14 @@ public readonly record struct OverlayLayoutFingerprint(
     string Foreground,
     string Background,
     PixelRect? AnchorBounds,
-    PixelRect? MagnifierArea,
+    PixelSize? MagnifierSize,
     double MagnifierScale)
 {
     public static OverlayLayoutFingerprint From(ProbeResult result, HoverTextSettings settings)
     {
+        // Only the magnifier's size affects layout. Its position follows the pointer every frame,
+        // and including it here forced a full relayout on every magnifier frame.
+        PixelRect? area = result.Magnifier?.CaptureArea;
         return new OverlayLayoutFingerprint(
             result.Source,
             result.DisplayKind,
@@ -24,7 +27,7 @@ public readonly record struct OverlayLayoutFingerprint(
             settings.Foreground,
             settings.Background,
             result.AnchorBounds,
-            result.Magnifier?.CaptureArea,
+            area is { } rect ? new PixelSize(rect.Width, rect.Height) : null,
             result.Magnifier?.Scale ?? 0);
     }
 }

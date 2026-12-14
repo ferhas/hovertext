@@ -34,12 +34,13 @@ Windows users deserve the same kind of lightweight help. HoverText is built to f
 - Press `Esc` to temporarily hide Hover Typing until the text changes again
 - Shows a large, high-contrast, always-on-top floating text window near the cursor
 - Uses Windows UI Automation first for reliable control text
-- Falls back to optional Tesseract OCR when UI Automation cannot provide text
+- Falls back to local OCR (built-in Windows OCR, then optional Tesseract) when UI Automation cannot provide text, showing the line under the pointer
 - Falls back again to a 3x pixel magnifier around the cursor when OCR is unavailable or fails
 - Shows tooltip-like text for icon-only controls instead of jumping straight into magnifier mode
 - Shrinks long text automatically to reduce clipping
 - Avoids screen edges and works across common browsers, editors, Explorer, and desktop apps
-- Runs from the system tray and stores settings in `%APPDATA%\HoverText\settings.json`
+- Runs from the system tray and stores settings in `%APPDATA%\HoverText\settings.json` (unexpected errors are logged to `%APPDATA%\HoverText\error.log`)
+- Works with Windows display scaling (125% / 150% / 200%) and monitors placed left of or above the primary display
 
 ## Who it is for
 
@@ -86,7 +87,7 @@ The repository also includes a GitHub Actions workflow that builds and tests the
 
 ## OCR
 
-OCR support is optional and uses the Tesseract CLI. If `tesseract.exe` is available in `PATH`, or installed at `C:\Program Files\Tesseract-OCR\tesseract.exe`, HoverText will enable the OCR fallback automatically. Otherwise, it falls back to pixel magnification.
+OCR runs locally and can be turned off in settings. HoverText first uses the built-in Windows OCR engine (it uses your Windows display languages; if none of them has an OCR pack, it uses an installed Chinese pack, then any installed one). If that finds nothing and `tesseract.exe` is available in `PATH`, or installed at `C:\Program Files\Tesseract-OCR\tesseract.exe`, the Tesseract CLI is tried as a second fallback. Windows OCR shows the line under the pointer; if no line is close to the pointer, all recognised text in the capture area is shown.
 
 ## Privacy and security
 

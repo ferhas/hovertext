@@ -34,12 +34,13 @@ Windows 用户也需要类似的轻量帮助。HoverText 想补上这个空白�
 - 按 `Esc` 可临时隐藏输入放大，继续输入新内容后自动恢复
 - 在鼠标附近显示大字号、高对比度、置顶的悬浮文字窗口
 - 优先使用 Windows UI Automation 读取控件文本
-- UI Automation 无法提供文本时，可使用本地 Tesseract OCR 兜底
+- UI Automation 无法提供文本时，用本地 OCR 兜底（先用 Windows 自带 OCR，再用可选的 Tesseract），显示鼠标所在的那一行
 - OCR 不可用或识别失败时，回退为鼠标附近区域的 3x 像素放大
 - 对只有提示文本的图标或按钮，优先显示提示文字
 - 长文本会自动缩小字号，尽量减少裁切
 - 自动避开屏幕边缘，适配常见浏览器、编辑器、资源管理器和桌面应用
-- 常驻系统托盘，设置保存在 `%APPDATA%\HoverText\settings.json`
+- 常驻系统托盘，设置保存在 `%APPDATA%\HoverText\settings.json`（意外错误记录在 `%APPDATA%\HoverText\error.log`）
+- 支持 Windows 显示缩放（125%、150%、200%），以及放在主屏左侧或上方的副屏
 
 ## 适合谁
 
@@ -86,7 +87,7 @@ https://github.com/ferhas/hovertext/releases/latest/download/HoverText-win-x64.e
 
 ## OCR 说明
 
-OCR 是可选能力，使用本地 Tesseract CLI。如果 `tesseract.exe` 在 `PATH` 中，或安装在默认路径 `C:\Program Files\Tesseract-OCR\tesseract.exe`，HoverText 会自动启用 OCR 兜底；否则会直接使用像素放大兜底。
+OCR 在本地运行，可在设置中关闭。HoverText 先使用 Windows 自带的 OCR 引擎（使用 Windows 显示语言；这些语言都没有 OCR 语言包时，改用已安装的中文包，再没有就用任意已安装的语言包）；没有识别到文字时，如果 `tesseract.exe` 在 `PATH` 中，或安装在默认路径 `C:\Program Files\Tesseract-OCR\tesseract.exe`，会再尝试 Tesseract CLI。Windows OCR 显示鼠标所在的那一行；鼠标附近没有文字时，显示截图区域内的全部识别结果。
 
 ## 隐私和安全
 
